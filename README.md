@@ -35,6 +35,45 @@ For version bump workflows, the version is bumped based on the labels attached t
 - `improvement` -> bumps minor
 - _(none)_ -> bumps patch
 
+## Pull Request Workflows
+
+### `pr_check.yml`
+
+This workflow checks that a PR has the required labels and an assignee. While something is missing, the check fails and a
+comment on the PR lists the problems. The comment is removed once everything is fixed.
+
+#### Requirements
+
+- The calling workflow must be triggered by `pull_request`. Include the `labeled`, `unlabeled`, `assigned` and
+  `unassigned` types so that the check re-runs when labels or assignees change.
+- The calling job must grant `pull-requests: write`, which is needed to comment on the PR.
+
+#### Inputs
+
+- `label-groups`: One group per line, as `name: label1,label2,...`. The PR needs at least one label from each group. Blank
+  lines and lines starting with `#` are ignored. (default: empty, which skips the label checks)
+- `require-assignee`: Whether to fail if the PR has no assignee (default: `true`)
+
+#### Example Usage
+
+```yaml
+name: PR config check
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize, labeled, unlabeled, assigned, unassigned]
+
+jobs:
+  check:
+    permissions:
+      pull-requests: write
+    uses: box-id/github-actions-oss/.github/workflows/pr_check.yml@main
+    with:
+      label-groups: |
+        type: breaking,improvement,bug,deprecation
+      require-assignee: true
+```
+
 ## Elixir Workflows
 
 ### `elixir_version_bump.yml`

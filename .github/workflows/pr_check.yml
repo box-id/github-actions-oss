@@ -1,0 +1,126 @@
+name: PR config check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      label-groups:
+        description: |
+          One group per line, "name: label1,label2,...".
+          The PR needs at least one label from each group.
+          Leave empty to skip label checks. Blank lines and lines starting with # are ignored.
+        type: string
+        required: false
+        default: ""
+      require-assignee:
+        description: Fail if the PR has no assignee.
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  pr-config:
+    runs-on: ubuntu-latest
+    permissions:
+      # write: to create, update and delete the PR comment listing the problems
+      pull-requests: write
+    # Label/assign events often fire in bursts: only the latest state should comment
+    concurrency:
+      group: pr-config-check-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          # Passed via env, not interpolated into the script, so input values can't inject code
+          LABEL_GROUPS: ${{ inputs.label-groups }}
+          REQUIRE_ASSIGNEE: ${{ inputs.require-assignee }}
+        with:
+          script: |
+            const eventPr = context.payload.pull_request;
+            if (!eventPr) {
+              core.setFailed(`This workflow must be called from a pull_request event (got "${context.eventName}")`);
+              return;
+            }
+
+            // Re-runs replay the old event payload, so read the current labels and assignees
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: eventPr.number });
+
+            const labels = pr.labels.map(l => l.name);
+            const errors = [];
+
+            // Parse "name: a,b,c" lines into groups
+            const groups = [];
+            const lines = (process.env.LABEL_GROUPS ?? '').split('\n');
+            lines.forEach((raw, i) => {
+              const line = raw.trim();
+              if (!line || line.startsWith('#')) return;
+
+              const sep = line.indexOf(':');
+              const name = sep > 0 ? line.slice(0, sep).trim() : '';
+              const allowed = sep > 0
+                ? line.slice(sep + 1).split(',').map(x => x.trim()).filter(Boolean)
+                : [];
+
+              if (!name || allowed.length === 0) {
+                errors.push(`Invalid label-groups line ${i + 1}: "${line}" (expected "name: label1,label2")`);
+                return;
+              }
+              groups.push({ name, allowed });
+            });
+
+            if (groups.length === 0) core.info('No label groups configured, skipping label checks');
+
+            for (const { name, allowed } of groups) {
+              if (!labels.some(l => allowed.includes(l))) {
+                errors.push(`Missing a ${name} label (one of: ${allowed.join(', ')})`);
+              }
+            }
+
+            if (process.env.REQUIRE_ASSIGNEE === 'true') {
+              if (pr.assignees.length === 0) errors.push('PR has no assignee');
+            } else {
+              core.info('require-assignee is false, skipping assignee check');
+            }
+
+            core.info(`Labels: ${labels.join(', ') || '(none)'}`);
+            core.info(`Assignees: ${pr.assignees.map(a => a.login).join(', ') || '(none)'}`);
+
+            // Keep one comment on the PR in sync with the result: create or update it
+            // while there are errors, delete it once they are fixed.
+            // Found again by its author and a hidden marker in its body: others may quote the marker.
+            const marker = '<!-- pr-config-check -->';
+            const issue = { owner: context.repo.owner, repo: context.repo.repo, issue_number: pr.number };
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, issue);
+              const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.includes(marker));
+
+              if (errors.length) {
+                const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+                const body = [
+                  marker,
+                  '### ❌ PR config check failed',
+                  '',
+                  'Please fix the following before merging:',
+                  '',
+                  ...errors.map(e => `- ${e}`),
+                  '',
+                  `<sub>This comment is updated on every check run and removed once all checks pass. [Latest run](${runUrl})</sub>`,
+                ].join('\n');
+
+                if (!existing) {
+                  await github.rest.issues.createComment({ ...issue, body });
+                  core.info('Created PR comment');
+                } else if (existing.body !== body) {
+                  await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+                  core.info('Updated PR comment');
+                }
+              } else if (existing) {
+                await github.rest.issues.deleteComment({ ...context.repo, comment_id: existing.id });
+                core.info('Deleted resolved PR comment');
+              }
+            } catch (e) {
+              // e.g. read-only token on PRs from forks: the check result still counts
+              core.warning(`Could not sync PR comment: ${e.message}`);
+            }
+
+            if (errors.length) core.setFailed(errors.join('\n'));
+            else core.info('All PR config checks passed');
