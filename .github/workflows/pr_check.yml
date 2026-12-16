@@ -35,11 +35,14 @@ jobs:
           REQUIRE_ASSIGNEE: ${{ inputs.require-assignee }}
         with:
           script: |
-            const pr = context.payload.pull_request;
-            if (!pr) {
+            const eventPr = context.payload.pull_request;
+            if (!eventPr) {
               core.setFailed(`This workflow must be called from a pull_request event (got "${context.eventName}")`);
               return;
             }
+
+            // Re-runs replay the old event payload, so read the current labels and assignees
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: eventPr.number });
 
             const labels = pr.labels.map(l => l.name);
             const errors = [];
@@ -83,12 +86,12 @@ jobs:
 
             // Keep one comment on the PR in sync with the result: create or update it
             // while there are errors, delete it once they are fixed.
-            // Found again by a hidden marker in its body.
+            // Found again by its author and a hidden marker in its body: others may quote the marker.
             const marker = '<!-- pr-config-check -->';
             const issue = { owner: context.repo.owner, repo: context.repo.repo, issue_number: pr.number };
             try {
               const comments = await github.paginate(github.rest.issues.listComments, issue);
-              const existing = comments.find(c => c.body?.includes(marker));
+              const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.includes(marker));
 
               if (errors.length) {
                 const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
